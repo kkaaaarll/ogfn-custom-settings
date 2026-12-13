@@ -35,6 +35,7 @@ namespace Engine1241
     void NameToString(FName Name, wchar_t* Out, size_t Count);
     bool IsA(UObj* Object, UObj* Class);
     UObj* FindClass(const wchar_t* Name);
+    UObj* FindBlueprintClass(const wchar_t* Name);
     UObj* FindFunction(const wchar_t* Name, const wchar_t* OuterName);
     UObj* FindObject(const wchar_t* Name);
 

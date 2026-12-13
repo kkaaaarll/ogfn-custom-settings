@@ -7,5 +7,6 @@ namespace Tellurium
         void Start();
         bool IsShatterTabShown();
         void GameThreadTick();
+        void MovementTick();
     }
 }

@@ -17,13 +17,124 @@ namespace
 
     Engine1241::UObj* StringToNameFunc = nullptr;
     Engine1241::UObj* KismetStringDefault = nullptr;
-    SRWLOCK LogLock = SRWLOCK_INIT;
 
     uint8_t* ItemAt(int32_t Index)
     {
         auto Chunks = *(uint8_t***)(Engine1241::Base + GObjectsRva);
         auto Chunk = Chunks ? Chunks[Index / 0x10000] : nullptr;
         return Chunk ? Chunk + (Index % 0x10000) * 24 : nullptr;
+    }
+
+    struct FKnownName { wchar_t Text[128]; Engine1241::FName Name; };
+    constexpr int KnownNameCapacity = 1024;
+    FKnownName KnownNames[KnownNameCapacity];
+    volatile long KnownNameCount = 0;
+    SRWLOCK KnownNameLock = SRWLOCK_INIT;
+
+    bool FindKnownName(const wchar_t* Text, Engine1241::FName& Out)
+    {
+        bool bFound = false;
+        AcquireSRWLockShared(&KnownNameLock);
+        for (long i = 0; i < KnownNameCount && !bFound; i++)
+            if (wcscmp(KnownNames[i].Text, Text) == 0)
+                Out = KnownNames[i].Name, bFound = true;
+        ReleaseSRWLockShared(&KnownNameLock);
+        return bFound;
+    }
+
+    void RememberName(const wchar_t* Text, Engine1241::FName Name)
+    {
+        if (wcslen(Text) >= 128)
+            return;
+        Engine1241::FName Existing;
+        if (FindKnownName(Text, Existing))
+            return;
+        AcquireSRWLockExclusive(&KnownNameLock);
+        if (KnownNameCount < KnownNameCapacity)
+        {
+            wcscpy_s(KnownNames[KnownNameCount].Text, Text);
+            KnownNames[KnownNameCount].Name = Name;
+            KnownNameCount++;
+        }
+        ReleaseSRWLockExclusive(&KnownNameLock);
+    }
+
+    struct FNameMatch
+    {
+        const wchar_t* Text;
+        Engine1241::FName Name{};
+        bool bKnown;
+
+        explicit FNameMatch(const wchar_t* InText) : Text(InText), bKnown(FindKnownName(InText, Name)) {}
+        bool Is(Engine1241::FName Other) const
+        {
+            return bKnown ? Other.Index == Name.Index && Other.Number == Name.Number : Engine1241::NameIs(Other, Text);
+        }
+        void Matched(Engine1241::FName Other)
+        {
+            if (!bKnown)
+                RememberName(Text, Other), Name = Other, bKnown = true;
+        }
+    };
+
+    SRWLOCK LogLock = SRWLOCK_INIT;
+    char* LogQueue = nullptr;
+    size_t LogQueueUsed = 0;
+    constexpr size_t LogQueueCapacity = 256 * 1024;
+    HANDLE LogEvent = nullptr;
+    wchar_t LogPath[MAX_PATH] = L"";
+
+    DWORD WINAPI LogThread(LPVOID)
+    {
+        char* Batch = (char*)malloc(LogQueueCapacity);
+        for (;;)
+        {
+            WaitForSingleObject(LogEvent, 1000);
+            AcquireSRWLockExclusive(&LogLock);
+            size_t Size = LogQueueUsed;
+            if (Size && Batch)
+                memcpy(Batch, LogQueue, Size);
+            LogQueueUsed = 0;
+            ReleaseSRWLockExclusive(&LogLock);
+            if (!Size || !Batch)
+                continue;
+            FILE* File = nullptr;
+            if (_wfopen_s(&File, LogPath, L"ab") == 0 && File)
+            {
+                fwrite(Batch, 1, Size, File);
+                fclose(File);
+            }
+        }
+        return 0;
+    }
+
+    bool StartLogWriter()
+    {
+        static volatile long State = 0;
+        if (State == 2)
+            return true;
+        if (State == 3)
+            return false;
+        if (InterlockedCompareExchange(&State, 1, 0) != 0)
+        {
+            while (State == 1)
+                Sleep(0);
+            return State == 2;
+        }
+        wchar_t* Local = nullptr;
+        bool bOk = SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &Local));
+        if (bOk)
+        {
+            swprintf_s(LogPath, L"%s\\Shatter", Local);
+            CoTaskMemFree(Local);
+            CreateDirectoryW(LogPath, nullptr);
+            wcscat_s(LogPath, L"\\client.log");
+            LogQueue = (char*)malloc(LogQueueCapacity);
+            LogEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            bOk = LogQueue && LogEvent && CreateThread(0, 0, LogThread, 0, 0, 0);
+        }
+        InterlockedExchange(&State, bOk ? 2 : 3);
+        return bOk;
     }
 }
 
@@ -90,52 +201,71 @@ bool Engine1241::IsA(UObj* Object, UObj* Class)
     return false;
 }
 
+namespace
+{
+    Engine1241::UObj* SafeFindObject(FNameMatch& Name)
+    {
+        __try
+        {
+            int32_t Num = Engine1241::ObjectCount();
+            for (int32_t i = 0; i < Num; i++)
+            {
+                auto Object = Engine1241::ObjectAt(i);
+                if (Object && Name.Is(Object->Name))
+                {
+                    Name.Matched(Object->Name);
+                    return Object;
+                }
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return nullptr;
+    }
+
+    Engine1241::UObj* SafeFindPair(FNameMatch& Name, FNameMatch& Other, bool bOuter)
+    {
+        __try
+        {
+            int32_t Num = Engine1241::ObjectCount();
+            for (int32_t i = 0; i < Num; i++)
+            {
+                auto Object = Engine1241::ObjectAt(i);
+                auto Related = Object ? (bOuter ? Object->Outer : Object->Class) : nullptr;
+                if (Related && Name.Is(Object->Name) && Other.Is(Related->Name))
+                {
+                    Name.Matched(Object->Name);
+                    Other.Matched(Related->Name);
+                    return Object;
+                }
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return nullptr;
+    }
+}
+
 Engine1241::UObj* Engine1241::FindObject(const wchar_t* Name)
 {
-    __try
-    {
-        int32_t Num = ObjectCount();
-        for (int32_t i = 0; i < Num; i++)
-        {
-            auto Object = ObjectAt(i);
-            if (Object && NameIs(Object->Name, Name))
-                return Object;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
+    FNameMatch Match(Name);
+    return SafeFindObject(Match);
 }
 
 Engine1241::UObj* Engine1241::FindClass(const wchar_t* Name)
 {
-    __try
-    {
-        int32_t Num = ObjectCount();
-        for (int32_t i = 0; i < Num; i++)
-        {
-            auto Object = ObjectAt(i);
-            if (Object && Object->Class && NameIs(Object->Name, Name) && NameIs(Object->Class->Name, L"Class"))
-                return Object;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
+    FNameMatch Match(Name), ClassClass(L"Class");
+    return SafeFindPair(Match, ClassClass, false);
+}
+
+Engine1241::UObj* Engine1241::FindBlueprintClass(const wchar_t* Name)
+{
+    FNameMatch Match(Name), ClassClass(L"BlueprintGeneratedClass");
+    return SafeFindPair(Match, ClassClass, false);
 }
 
 Engine1241::UObj* Engine1241::FindFunction(const wchar_t* Name, const wchar_t* OuterName)
 {
-    __try
-    {
-        int32_t Num = ObjectCount();
-        for (int32_t i = 0; i < Num; i++)
-        {
-            auto Object = ObjectAt(i);
-            if (Object && Object->Outer && NameIs(Object->Name, Name) && NameIs(Object->Outer->Name, OuterName))
-                return Object;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
+    FNameMatch Match(Name), Outer(OuterName);
+    return SafeFindPair(Match, Outer, true);
 }
 
 void Engine1241::ProcessEvent(UObj* Object, UObj* Function, void* Params)
@@ -208,21 +338,17 @@ void Engine1241::Log(const char* Format, ...)
     if (Console)
         printf("%s\n", Line);
 
-    wchar_t* Local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &Local)))
+    if (!StartLogWriter())
         return;
-    wchar_t Path[MAX_PATH];
-    swprintf_s(Path, L"%s\\Shatter", Local);
-    CoTaskMemFree(Local);
-    CreateDirectoryW(Path, nullptr);
-    wcscat_s(Path, L"\\client.log");
-
+    size_t Size = strlen(Line);
     AcquireSRWLockExclusive(&LogLock);
-    FILE* File = nullptr;
-    if (_wfopen_s(&File, Path, L"a") == 0 && File)
+    if (LogQueueUsed + Size + 2 <= LogQueueCapacity)
     {
-        fprintf(File, "%s\n", Line);
-        fclose(File);
+        memcpy(LogQueue + LogQueueUsed, Line, Size);
+        LogQueue[LogQueueUsed + Size] = '\r';
+        LogQueue[LogQueueUsed + Size + 1] = '\n';
+        LogQueueUsed += Size + 2;
     }
     ReleaseSRWLockExclusive(&LogLock);
+    SetEvent(LogEvent);
 }
